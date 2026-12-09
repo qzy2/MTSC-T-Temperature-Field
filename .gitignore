@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+dist/
+build/
+
+# Large model checkpoints, ONNX binaries, and runtime outputs
+outputs/
+models/
+*.pth
+*.pt
+*.onnx
+*.onnx.data
+*.joblib
+*.npz
+*.pkl
+
+# IDE and OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

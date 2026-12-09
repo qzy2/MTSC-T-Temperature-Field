@@ -1,898 +1,690 @@
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
-import pandas as pd
-import numpy as np
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import confusion_matrix
-import matplotlib.pyplot as plt
-import onnxruntime as ort
-import scipy.special
+"""MTSC-Transformer training, ONNX export, and multi-seed ensemble inference.
 
-# Set random seed for reproducibility
-def set_seed(seed):
+Trains a 5-seed ensemble of 3-layer Pre-LN Transformer classifiers using a
+strict zero-overlap temporal-block holdout split and composite loss:
+    L = L_CE(label_smoothing=0.2) + lambda_rec * L_rec_mix
+
+If an optional interior collocation basis (`.npz`) is provided, mixture
+reconstruction is evaluated on both the 19 sensor residual histories and interior
+collocation points; otherwise, mixture reconstruction uses the 19 sensor
+trajectories directly from `data/one-hot_dataset_v3.csv`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+from itertools import combinations
+import json
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.interpolate import PchipInterpolator
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from scripts.mtsc_model import TransformerClassifier
+
+
+ROOT = Path(__file__).resolve().parent
+DATA_DIR = ROOT / "data"
+OUTPUT_DIR = ROOT / "outputs"
+
+SEQ_LEN = 3
+STEP_HOURS = 4
+HISTORY_OFFSETS = np.array([8, 4, 0], dtype=int)
+FUTURE_LEADS = (12, 24)
+DEFAULT_SEEDS = (42, 43, 44, 45, 46)
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    np.random.seed(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-set_seed(42)
 
-# --- Configuration ---
-DATASET_PATH = 'one-hot_dataset.csv'
-TEMP_INPUT_PATH = 'TempInput.csv'
-BEST_MODEL_PATH = 'best_transformer_model_test.pth'
-ONNX_MODEL_PATH = 'transformer_model_test.onnx'
-PROBABILITIES_OUTPUT_PATH = 'Transformer_predictions.csv'
-TRAINING_HISTORY_PATH = 'training_history.csv'
-TRAIN = 1
+def load_dataset_and_basis(
+    dataset_path: Path,
+    basis_npz: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[int], int]:
+    """Load `one-hot_dataset_v3.csv` into [num_classes, 673, 1+n_sensors] traces."""
+    df = pd.read_csv(dataset_path)
+    sensor_ids = [int(c) for c in df.columns[1:-1]]
+    labels = sorted(df["label"].astype(int).unique().tolist())
+    num_classes = len(labels)
+    if labels != list(range(1, num_classes + 1)):
+        raise ValueError(f"Expected contiguous class labels 1..{num_classes}, got {labels[:5]}")
 
-NUM_CLASSES = 31
-LABEL_SMOOTHING_ALPHA = 0.1
-
-# Transformer Hyperparameters
-D_MODEL = 512
-NHEAD = 8
-NUM_ENCODER_LAYERS = 8
-DIM_FEEDFORWARD = 1024
-DROPOUT = 0.3
-
-# Training Configuration
-BATCH_SIZE = 256
-EPOCHS = 500
-LEARNING_RATE = 1e-4
-EARLY_STOP_PATIENCE = 50
-
-# Data Split Ratios
-TRAIN_RATIO = 0.8
-VAL_RATIO = 0.1
-TEST_RATIO = 0.1
-
-# Multi-scale Training Configuration
-USE_MULTISCALE = True  # Set to True to enable multi-scale training
-MULTISCALE_INTERVALS = [1, 2, 4, 8, 10, 50]  # List of time intervals to use
-BALANCE_SCALES = False  # Whether to balance sample counts across scales
-ADD_INTERVAL_FEATURE = False  # Whether to add time interval as an extra feature (optional)
-
-# Time Modeling Upgrade Switches
-ADD_DELTA_TIME = False          # Whether to add Δt feature (calculated based on raw time column, first element 0)
-USE_TIME_AWARE_PE = True       # Whether to use continuous position encoding based on real-time timestamps
-
-# Dynamic Learning Rate Configuration
-USE_LR_SCHEDULER = True
-# Options: 'cosine' (annealing per epoch), 'plateau' (reduce on validation loss plateau), 'none'
-LR_SCHEDULER_TYPE = 'plateau'
-# CosineAnnealingLR parameters
-SCHEDULER_ETA_MIN = 1e-6
-# ReduceLROnPlateau parameters
-PLATEAU_FACTOR = 0.5
-PLATEAU_PATIENCE = 10
-MIN_LR = 1e-6
-
-DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f"Using device: {DEVICE}")
-
-SEQ_LEN = 3
-TARGET_TIME_INTERVAL = 4
-
-# --- Data Loading & Preprocessing ---
-print("\n" + "="*70)
-print("✓ Normalization Strategy: Z-Score (mean/std) on all features; if Δt enabled, Δt is also Z-Scored")
-print("="*70)
-print("Loading data...")
-df = pd.read_csv(DATASET_PATH, skiprows=1, header=None)
-
-TIME_COL_IDX = 0
-LABEL_COL_IDX = df.shape[1] - 1
-
-# Calculate sampling step
-sample_times = df.iloc[:5, TIME_COL_IDX].astype(float).values
-if len(sample_times) > 1:
-    raw_interval = sample_times[1] - sample_times[0]
-    sample_step = max(1, int(round(TARGET_TIME_INTERVAL / raw_interval)))
-else:
-    sample_step = 4
-print(f"Sequence step: {sample_step}")
-
-X = df.iloc[:, :-1].values
-y = df.iloc[:, -1].values
-NUM_FEATURES = X.shape[1]
-print(f"Features: {NUM_FEATURES}, Samples: {len(y)}")
-
-# Validate label range
-valid_indices = (y >= 1) & (y <= NUM_CLASSES)
-X = X[valid_indices]
-y = y[valid_indices]
-
-# --- Construct Time Series Samples ---
-def create_sequences_grouped_with_metadata(features_with_time_and_label, seq_len):
-    """
-    Create sequence metadata (variable intervals)
-    Returns: start index, label, and group sequence length for each sample
-    """
-    time_idx = 0
-    label_idx = features_with_time_and_label.shape[1] - 1
-    
-    sequence_metadata = []  # Store (group_data, start_idx, label)
-    
-    cols = list(range(features_with_time_and_label.shape[1]))
-    tmp_df = pd.DataFrame(features_with_time_and_label, columns=cols)
-    
-    for label_val, g in tmp_df.groupby(label_idx, sort=False):
-        g_sorted = g.sort_values(by=time_idx)
-        g_values = g_sorted.values
-        feats = g_values[:, :-1]  # Remove label column
-        
-        # Record all possible start positions for this group
-        for start in range(len(feats)):
-            sequence_metadata.append({
-                'features': feats,  # Data for the whole group
-                'start_idx': start,
-                'label': int(label_val) - 1,
-                'max_len': len(feats)
-            })
-    
-    return sequence_metadata
-
-
-class MultiScaleSequenceDataset(Dataset):
-    """
-    Dataset supporting multi-scale training
-    Randomly selects a time interval each time a sample is retrieved
-    """
-    def __init__(self, sequence_metadata, seq_len, intervals, scale_mean_std=None):
-        self.sequence_metadata = sequence_metadata
-        self.seq_len = seq_len
-        self.intervals = intervals
-        self.scale_mean_std = scale_mean_std
-        
-        # Pre-filter available sample indices per interval
-        self.valid_samples_per_interval = {}
-        for interval in intervals:
-            min_len = (seq_len - 1) * interval + 1
-            valid_indices = [
-                i for i, meta in enumerate(sequence_metadata)
-                if meta['max_len'] - meta['start_idx'] >= min_len
-            ]
-            self.valid_samples_per_interval[interval] = valid_indices
-        
-        # Use union of all intervals as valid samples
-        all_valid = set()
-        for indices in self.valid_samples_per_interval.values():
-            all_valid.update(indices)
-        self.valid_indices = sorted(list(all_valid))
-        
-    def __len__(self):
-        return len(self.valid_indices)
-    
-    def __getitem__(self, idx):
-        actual_idx = self.valid_indices[idx]
-        meta = self.sequence_metadata[actual_idx]
-        
-        # Randomly select an available time interval
-        available_intervals = [
-            interval for interval in self.intervals
-            if actual_idx in self.valid_samples_per_interval[interval]
-        ]
-        interval = np.random.choice(available_intervals)
-        
-        # Construct sequence (Causal alignment + Left padding, aligned with inference window)
-        feats = meta['features']  # shape: (max_len, F)
-        max_len = meta['max_len']
-        # Randomly select current time point as window end in [0, max_len-1]
-        end_idx = np.random.randint(0, max_len)
-        # Sample backwards with interval, pad with index 0 (repeat first sample) if insufficient
-        back_indices = [max(0, end_idx - k * interval) for k in range(self.seq_len)]
-        back_indices.reverse()  # Time order: Old to New
-        sequence = feats[back_indices, :]
-        raw_time = sequence[:, 0].copy()
-
-        # Append Δt feature (Calculated from raw time, first element 0)
-        if ADD_DELTA_TIME:
-            dt = np.zeros((self.seq_len, 1), dtype=sequence.dtype)
-            if self.seq_len > 1:
-                dt[1:, 0] = np.diff(raw_time)
-            sequence = np.concatenate([sequence, dt], axis=1)
-
-        # Normalization: Z-Score on all features (including Δt if appended)
-        if self.scale_mean_std is not None:
-            train_mean, train_std = self.scale_mean_std
-            train_mean = np.asarray(train_mean)
-            train_std = np.asarray(train_std)
-            std = train_std.copy()
-            std[std == 0] = 1.0
-            sequence = (sequence - train_mean) / std
-        
-        return torch.tensor(sequence, dtype=torch.float32), torch.tensor(meta['label'], dtype=torch.long)
-
-
-# (Fallback) Single-scale sequence construction and dataset wrapper for USE_MULTISCALE=False
-def create_sequences_grouped(features_with_time_and_label, seq_len, step):
-    """
-    Construct equal-interval sequence samples based on fixed step size.
-    Note: Time interval comes from raw data time column (col 1), no resampling.
-    Returns X_seq: (num_samples, seq_len, num_features), y_seq: (num_samples,)
-    """
-    time_idx = 0
-    label_idx = features_with_time_and_label.shape[1] - 1
-    cols = list(range(features_with_time_and_label.shape[1]))
-    tmp_df = pd.DataFrame(features_with_time_and_label, columns=cols)
-
-    X_list = []
-    y_list = []
-    for label_val, g in tmp_df.groupby(label_idx, sort=False):
-        g_sorted = g.sort_values(by=time_idx)
-        g_values = g_sorted.values
-        feats = g_values[:, :-1]
-        max_start = len(feats) - (seq_len - 1) * step
-        for start in range(0, max_start):
-            indices = [start + k * step for k in range(seq_len)]
-            X_list.append(feats[indices, :])
-            y_list.append(int(label_val) - 1)
-
-    if len(X_list) == 0:
-        return np.empty((0, seq_len, features_with_time_and_label.shape[1]-1)), np.empty((0,), dtype=int)
-
-    return np.array(X_list, dtype=float), np.array(y_list, dtype=int)
-
-
-class SequenceDataset(Dataset):
-    """Simple tensor wrapper dataset for single-scale training"""
-    def __init__(self, X, y):
-        self.X = torch.tensor(X, dtype=torch.float32)
-        self.y = torch.tensor(y, dtype=torch.long)
-
-    def __len__(self):
-        return len(self.y)
-
-    def __getitem__(self, idx):
-        return self.X[idx], self.y[idx]
-
-
-# Construct sequence metadata
-Xy_full = np.concatenate([X, y.reshape(-1, 1)], axis=1)
-
-if USE_MULTISCALE:
-    print("\n" + "="*70)
-    print("Using dynamic multi-scale training mode")
-    print("="*70)
-    
-    # Create sequence metadata (variable intervals)
-    sequence_metadata = create_sequences_grouped_with_metadata(Xy_full, SEQ_LEN)
-    print(f"Total sequence metadata: {len(sequence_metadata)}")
-    
-    # Split Train/Val/Test (at metadata level)
-    labels_for_split = np.array([meta['label'] for meta in sequence_metadata])
-    
-    meta_train_val, meta_test, y_train_val, y_test = train_test_split(
-        sequence_metadata, labels_for_split, 
-        test_size=TEST_RATIO, stratify=labels_for_split, random_state=42
-    )
-    
-    relative_val_ratio = VAL_RATIO / (TRAIN_RATIO + VAL_RATIO)
-    meta_train, meta_val, y_train, y_val = train_test_split(
-        meta_train_val, y_train_val, 
-        test_size=relative_val_ratio, random_state=42, stratify=y_train_val
-    )
-    
-    print(f"\nDataset Split:")
-    print(f"  Train metadata: {len(meta_train)}")
-    print(f"  Val metadata: {len(meta_val)}")
-    print(f"  Test metadata: {len(meta_test)}")
-    print(f"  Multi-scale intervals: {MULTISCALE_INTERVALS}")
-    print(f"  Randomly selecting sample interval per epoch")
-    print(f"  Training window construction: Causal alignment + Left padding (matching inference)")
-    
-    # Calculate normalization params (from train set), covering all features; include Δt if enabled
-    temp_samples_ext = []
-    sample_metas = meta_train[:min(400, len(meta_train))]
-    for meta in sample_metas:
-        # Try to cover multiple intervals
-        selected = False
-        for interval in MULTISCALE_INTERVALS:
-            min_len = (SEQ_LEN - 1) * interval + 1
-            if meta['max_len'] - meta['start_idx'] >= min_len:
-                start = meta['start_idx']
-                indices = [start + k * interval for k in range(SEQ_LEN)]
-                seq = meta['features'][indices, :]
-                if ADD_DELTA_TIME:
-                    raw_time_s = seq[:, 0].copy()
-                    dt = np.zeros((SEQ_LEN, 1), dtype=seq.dtype)
-                    if SEQ_LEN > 1:
-                        dt[1:, 0] = np.diff(raw_time_s)
-                    seq = np.concatenate([seq, dt], axis=1)
-                temp_samples_ext.append(seq)
-                selected = True
-                break
-        if not selected:
-            # Fallback: try interval 1
-            start = meta['start_idx']
-            if meta['max_len'] - start >= SEQ_LEN:
-                indices = [start + k for k in range(SEQ_LEN)]
-                seq = meta['features'][indices, :]
-                if ADD_DELTA_TIME:
-                    raw_time_s = seq[:, 0].copy()
-                    dt = np.zeros((SEQ_LEN, 1), dtype=seq.dtype)
-                    if SEQ_LEN > 1:
-                        dt[1:, 0] = np.diff(raw_time_s)
-                        
-                    seq = np.concatenate([seq, dt], axis=1)
-                temp_samples_ext.append(seq)
-    
-    if len(temp_samples_ext) > 0:
-        feat_total = NUM_FEATURES + (1 if ADD_DELTA_TIME else 0)
-        temp_array = np.stack(temp_samples_ext).reshape(-1, feat_total)
-        train_mean = temp_array.mean(axis=0)
-        train_std = temp_array.std(axis=0, ddof=0)
-    else:
-        # If sampling fails, use entire dataset (Δt mean/std approximated based on time)
-        base_max = X.max(axis=0)
-        base_min = X.min(axis=0)
-        base_mean = X.mean(axis=0)
-        base_std = X.std(axis=0, ddof=0)
-        if ADD_DELTA_TIME:
-            t_max = base_max[0]
-            t_min = base_min[0]
-            dt_mean = max(0.0, float((t_max - t_min))) / max(1, SEQ_LEN - 1)
-            dt_std = max(1e-6, float(t_max - t_min) / max(1, SEQ_LEN - 1))
-            train_mean = np.concatenate([base_mean, np.array([dt_mean])])
-            train_std = np.concatenate([base_std, np.array([dt_std])])
+    case_traces = []
+    expected_times = None
+    for label in labels:
+        sub = df[df["label"] == label].sort_values("time")
+        times = sub["time"].to_numpy()
+        if expected_times is None:
+            expected_times = times
         else:
-            train_mean = base_mean
-            train_std = base_std
-    
-    # Save normalization parameters (mean/std)
-    TRAIN_MEAN_STD_PATH = 'train_mean_std.csv'
-    with open(TRAIN_MEAN_STD_PATH, 'w', encoding='utf-8') as f:
-        f.write(",".join(map(str, train_mean)) + "\n")
-        f.write(",".join(map(str, train_std)) + "\n")
-    
-    # Create dynamic multi-scale datasets (Z-Score params)
-    scale_params = (train_mean, train_std)
-    train_dataset = MultiScaleSequenceDataset(meta_train, SEQ_LEN, MULTISCALE_INTERVALS, scale_params)
-    val_dataset = MultiScaleSequenceDataset(meta_val, SEQ_LEN, MULTISCALE_INTERVALS, scale_params)
-    test_dataset = MultiScaleSequenceDataset(meta_test, SEQ_LEN, MULTISCALE_INTERVALS, scale_params)
-    
-    print(f"\nValid Samples:")
-    print(f"  Train: {len(train_dataset)}")
-    print(f"  Val: {len(val_dataset)}")
-    print(f"  Test: {len(test_dataset)}")
-    feat_total = NUM_FEATURES + (1 if ADD_DELTA_TIME else 0)
-    print(f"  ✓ Normalization: Z-Score on all {feat_total} input features")
-    if ADD_DELTA_TIME:
-        print(f"  ✓ Δt feature enabled (appended as last column), model input dimension +1")
-    if USE_TIME_AWARE_PE:
-        print(f"  ✓ Time-aware continuous positional encoding enabled (using time column as position)")
-    print("="*70)
-    
-    # Create DataLoader
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False)
-    
-    # Create variables for compatibility
-    X_train_scaled = None
-    X_val_scaled = None
-    X_test_scaled = None
-    
-else:
-    # Single-scale training (original logic)
-    print("\nUsing single-scale training mode")
-    X_seq, y_seq = create_sequences_grouped(Xy_full, SEQ_LEN, sample_step)
-    print(f"Sequence samples: {len(X_seq)}, shape: {X_seq.shape[1:]}")
-    
-    # Dataset Split
-    X_train_val, X_test, y_train_val, y_test = train_test_split(
-        X_seq, y_seq, test_size=TEST_RATIO, stratify=y_seq, random_state=42
-    )
-    relative_val_ratio = VAL_RATIO / (TRAIN_RATIO + VAL_RATIO)
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_train_val, y_train_val, test_size=relative_val_ratio, random_state=42, stratify=y_train_val
-    )
-    
-    # === Z-Score normalization on all features; include Δt if enabled ===
-    X_train_reshape = X_train.reshape(-1, NUM_FEATURES)
-    train_mean = X_train_reshape.mean(axis=0)
-    train_std = X_train_reshape.std(axis=0, ddof=0)
+            np.testing.assert_array_equal(times, expected_times)
+        case_traces.append(sub.iloc[:, :-1].to_numpy(dtype=np.float64))
 
-    std = train_std.copy()
+    traces = np.stack(case_traces)  # [K, T, 1 + S]
+    sensor_basis = traces[:, :, 1:].transpose(1, 2, 0).astype(np.float32)  # [T, S, K]
+
+    if basis_npz is not None and basis_npz.is_file():
+        npz = np.load(basis_npz)
+        np.testing.assert_array_equal(npz["hours"], expected_times)
+        probe_basis = npz["basis"][:, len(sensor_ids) :, :num_classes].astype(np.float32)
+        full_basis = np.concatenate((sensor_basis, probe_basis), axis=1)
+    else:
+        full_basis = sensor_basis
+    return traces, full_basis, sensor_ids, num_classes
+
+
+def build_grouped_splits(
+    traces: np.ndarray,
+    num_classes: int,
+    scaler_out: Path | None = None,
+):
+    """Build strictly disjoint temporal-block splits and disjoint case pairs."""
+    n_hours = traces.shape[1]
+    n_features = traces.shape[2]
+
+    val_target_hours = {
+        h
+        for b in range(0, n_hours - 1, 96)
+        for h in range(b + 48, min(b + 60, n_hours))
+        if h % STEP_HOURS == 0 and h >= STEP_HOURS
+    }
+    test_target_hours = {
+        h
+        for b in range(0, n_hours - 1, 96)
+        for h in range(b + 72, min(b + 84, n_hours))
+        if h % STEP_HOURS == 0 and h >= STEP_HOURS
+    }
+    assert val_target_hours.isdisjoint(test_target_hours)
+
+    def phase_windows(phase: int):
+        stamps = np.arange(phase, n_hours, STEP_HOURS)
+        positions = np.arange(len(stamps))
+        w_time = stamps[np.maximum(positions[:, None] - np.array([2, 1, 0]), 0)]
+        labels = np.repeat(np.arange(num_classes), len(stamps))
+        w_vals = traces[:, w_time, :].reshape(-1, SEQ_LEN, n_features)
+        w_hrs = np.tile(w_time, (num_classes, 1))
+        return w_vals, labels, w_hrs
+
+    x4, y4, h4 = phase_windows(STEP_HOURS)
+    val_mask = np.isin(h4[:, -1], sorted(val_target_hours))
+    test_mask = np.isin(h4[:, -1], sorted(test_target_hours))
+    val_x, val_y, val_h = x4[val_mask], y4[val_mask], h4[val_mask]
+    test_x, test_y, test_h = x4[test_mask], y4[test_mask], h4[test_mask]
+
+    forbidden = set(np.unique(val_h).tolist()) | set(np.unique(test_h).tolist())
+    train_xs, train_ys, train_hs = [], [], []
+    for ph in range(1, STEP_HOURS + 1):
+        xp, yp, hp = phase_windows(ph)
+        keep = ~np.any(np.isin(hp, list(forbidden)), axis=1)
+        train_xs.append(xp[keep])
+        train_ys.append(yp[keep])
+        train_hs.append(hp[keep])
+    train_x = np.concatenate(train_xs)
+    train_y = np.concatenate(train_ys)
+    train_h = np.concatenate(train_hs)
+
+    train_support = set(np.unique(train_h).tolist())
+    assert train_support.isdisjoint(forbidden)
+
+    pairs = np.asarray(list(combinations(range(num_classes), 2)))
+    shuffled = pairs[np.random.default_rng(1702).permutation(len(pairs))]
+    n_hold = len(shuffled) // 8
+    val_pairs = shuffled[:n_hold]
+    test_pairs = shuffled[n_hold : 2 * n_hold]
+    train_pairs = shuffled[2 * n_hold :]
+
+    max_mix_hour = n_hours - max(FUTURE_LEADS) - 1
+    mix_train_origins = np.array(
+        [
+            t
+            for t in range(int(HISTORY_OFFSETS[0]), max_mix_hour + 1)
+            if all((t + off) not in forbidden for off in (-8, -4, 0, *FUTURE_LEADS))
+        ],
+        dtype=int,
+    )
+
+    mean = train_x.reshape(-1, n_features).mean(axis=0)
+    std = train_x.reshape(-1, n_features).std(axis=0)
     std[std == 0] = 1.0
-    X_train_scaled = (X_train - train_mean) / std
-    X_val_scaled = (X_val - train_mean) / std
-    X_test_scaled = (X_test - train_mean) / std
+    if scaler_out is not None:
+        scaler_out.parent.mkdir(parents=True, exist_ok=True)
+        np.savetxt(scaler_out, np.vstack([mean, std]), delimiter=",", fmt="%.10f")
 
-    # Δt processing (calculated from raw time, normalized and appended)
-    if ADD_DELTA_TIME:
-        def compute_dt(arr):
-            N, L, _ = arr.shape
-            dt = np.zeros((N, L, 1), dtype=arr.dtype)
-            if L > 1:
-                dt[:, 1:, 0] = arr[:, 1:, 0] - arr[:, :-1, 0]
-            return dt
-        dt_train = compute_dt(X_train)
-        dt_val = compute_dt(X_val)
-        dt_test = compute_dt(X_test)
-
-        dt_train_flat = dt_train.reshape(-1, 1)
-        dt_mean = dt_train_flat.mean(axis=0)
-        dt_std = dt_train_flat.std(axis=0, ddof=0)
-        dt_std[dt_std == 0] = 1.0
-
-        dt_train_scaled = (dt_train - dt_mean) / dt_std
-        dt_val_scaled = (dt_val - dt_mean) / dt_std
-        dt_test_scaled = (dt_test - dt_mean) / dt_std
-
-        X_train_scaled = np.concatenate([X_train_scaled, dt_train_scaled], axis=2)
-        X_val_scaled = np.concatenate([X_val_scaled, dt_val_scaled], axis=2)
-        X_test_scaled = np.concatenate([X_test_scaled, dt_test_scaled], axis=2)
-
-        # Extend saved mean/std (for ONNX use)
-        train_mean = np.concatenate([train_mean, dt_mean])
-        train_std = np.concatenate([train_std, dt_std])
-    
-    # Save normalization parameters (all features, +1 length if Δt included): mean/std
-    TRAIN_MEAN_STD_PATH = 'train_mean_std.csv'
-    with open(TRAIN_MEAN_STD_PATH, 'w', encoding='utf-8') as f:
-        f.write(",".join(map(str, train_mean)) + "\n")
-        f.write(",".join(map(str, train_std)) + "\n")
-    
-    print(f"Train: {len(X_train_scaled)}, Val: {len(X_val_scaled)}, Test: {len(X_test_scaled)}")
-    feat_total = NUM_FEATURES + (1 if ADD_DELTA_TIME else 0)
-    print(f"✓ Z-Score normalization on all {feat_total} features (Δt={ADD_DELTA_TIME})")
-    
-    # Create Dataset and DataLoader
-    train_dataset = SequenceDataset(X_train_scaled, y_train)
-    val_dataset = SequenceDataset(X_val_scaled, y_val)
-    test_dataset = SequenceDataset(X_test_scaled, y_test)
-    
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False)
-
-
-# --- Transformer Model Definition ---
-
-class PositionalEncoding(nn.Module):
-    def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 5000):
-        super().__init__()
-        self.dropout = nn.Dropout(p=dropout)
-        position = torch.arange(max_len).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, d_model, 2) * (-torch.log(torch.tensor(10000.0)) / d_model))
-        pe = torch.zeros(max_len, d_model)
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
-        self.register_buffer('pe', pe.unsqueeze(0))
-
-    def forward(self, x):
-        seq_len = x.size(1)
-        x = x + self.pe[:, :seq_len, :]
-        return self.dropout(x)
-
-
-class TimePositionalEncoding(nn.Module):
-    """
-    Continuous Time Positional Encoding: Uses real-time timestamps `positions` (normalized) to generate sin/cos encoding.
-    - Input positions: shape (B, L) or (B, L, 1)
-    - Output: Same shape as x, added to x (Zero encoding added for CLS token first)
-    """
-    def __init__(self, d_model: int, dropout: float = 0.1):
-        super().__init__()
-        self.dropout = nn.Dropout(p=dropout)
-        self.d_model = d_model
-
-    def forward(self, x, positions):
-        # x: (B, L+1, D) where x[:,0,:] is CLS; positions: (B, L) or (B, L, 1)
-        if positions.dim() == 3:
-            positions = positions.squeeze(-1)
-        B, L_plus_1, D = x.shape
-        L = L_plus_1 - 1
-        positions = positions[:, :L]
-
-        device = x.device
-        positions = positions.to(x.dtype).to(device)  # (B, L)
-        # Construct div_term, same frequency strategy as standard Transformer
-        div_indices = torch.arange(0, D, 2, device=device, dtype=x.dtype)
-        div_term = torch.exp(div_indices * (-torch.log(torch.tensor(10000.0, dtype=x.dtype, device=device)) / D))
-
-        # pe for tokens (excluding CLS)
-        # pe_tok: (B, L, D)
-        pe_tok = torch.zeros(B, L, D, dtype=x.dtype, device=device)
-        sinus = positions.unsqueeze(-1) * div_term  # (B, L, D/2)
-        pe_tok[:, :, 0::2] = torch.sin(sinus)
-        pe_tok[:, :, 1::2] = torch.cos(sinus)
-
-        # Add zero encoding for CLS position, then concatenate
-        pe_cls = torch.zeros(B, 1, D, dtype=x.dtype, device=device)
-        pe_full = torch.cat([pe_cls, pe_tok], dim=1)  # (B, L+1, D)
-        x = x + pe_full
-        return self.dropout(x)
-
-
-class TransformerClassifier(nn.Module):
-    def __init__(self, num_features, num_classes, d_model, nhead, num_encoder_layers, dim_feedforward, dropout=0.1, use_time_pe=False):
-        super().__init__()
-        self.d_model = d_model
-        self.use_time_pe = use_time_pe
-        self.projection = nn.Linear(num_features, d_model)
-        if self.use_time_pe:
-            self.pos_encoder = TimePositionalEncoding(d_model, dropout)
-        else:
-            self.pos_encoder = PositionalEncoding(d_model, dropout, max_len=SEQ_LEN + 1)
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward,
-            dropout=dropout, batch_first=True
+    def to_ds(wx, wy, wh):
+        std_x = (wx - mean) / std
+        return TensorDataset(
+            torch.as_tensor(std_x, dtype=torch.float32),
+            torch.as_tensor(wy, dtype=torch.long),
+            torch.as_tensor(wh, dtype=torch.long),
+            torch.as_tensor(wx[:, :, 1:], dtype=torch.float32),
         )
-        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_encoder_layers)
-        self.norm = nn.LayerNorm(d_model)
-        self.classifier = nn.Linear(d_model, num_classes)
 
-    def forward(self, x):
-        batch_size = x.size(0)
-        # x: (B, L, F), where x[..., 0] is time feature (normalized by training set min-max)
-        x_proj = self.projection(x)
-        cls_tokens = self.cls_token.expand(batch_size, -1, -1)
-        x_proj = torch.cat((cls_tokens, x_proj), dim=1)
-        if self.use_time_pe:
-            time_positions = x[:, :, 0]  # Use time column in input as continuous position
-            x_pos = self.pos_encoder(x_proj, time_positions)
-        else:
-            x_pos = self.pos_encoder(x_proj)
-        x_enc = self.transformer_encoder(x_pos)
-        cls_output = x_enc[:, 0, :]
-        cls_output = self.norm(cls_output)
-        logits = self.classifier(cls_output)
-        return logits
-
-# Adjust model input feature count based on Δt configuration
-MODEL_NUM_FEATURES = NUM_FEATURES + (1 if ADD_DELTA_TIME else 0)
-model = TransformerClassifier(MODEL_NUM_FEATURES, NUM_CLASSES, D_MODEL, NHEAD, NUM_ENCODER_LAYERS, DIM_FEEDFORWARD, DROPOUT, use_time_pe=USE_TIME_AWARE_PE).to(DEVICE)
-criterion = nn.CrossEntropyLoss(label_smoothing=LABEL_SMOOTHING_ALPHA)
-optimizer = optim.AdamW(model.parameters(), lr=LEARNING_RATE)
-scheduler = None
-if USE_LR_SCHEDULER and LR_SCHEDULER_TYPE.lower() != 'none':
-    if LR_SCHEDULER_TYPE.lower() == 'cosine':
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=EPOCHS, eta_min=SCHEDULER_ETA_MIN
-        )
-        print(f"[LR] Using CosineAnnealingLR: T_max={EPOCHS}, eta_min={SCHEDULER_ETA_MIN}")
-    elif LR_SCHEDULER_TYPE.lower() == 'plateau':
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode='min', factor=PLATEAU_FACTOR, patience=PLATEAU_PATIENCE, min_lr=MIN_LR
-        )
-        print(f"[LR] Using ReduceLROnPlateau: factor={PLATEAU_FACTOR}, patience={PLATEAU_PATIENCE}, min_lr={MIN_LR}")
-    else:
-        print(f"[LR] Unknown LR_SCHEDULER_TYPE='{LR_SCHEDULER_TYPE}', scheduler disabled.")
-
-# --- Training Loop ---
-if TRAIN:
-    def calculate_accuracy_and_loss(loader, model, criterion, device):
-        model.eval()
-        correct = 0
-        total = 0
-        total_loss = 0
-        with torch.no_grad():
-            for features, labels in loader:
-                features, labels = features.to(device), labels.to(device)
-                logits = model(features)
-                loss = criterion(logits, labels)
-                total_loss += loss.item()
-                _, predicted = torch.max(logits.data, 1)
-                total += labels.size(0)
-                correct += (predicted == labels).sum().item()
-        return correct / total, total_loss / len(loader)
-
-    print("Starting training...")
-    best_val_acc = 0.0
-    epochs_no_improve = 0
-    best_model_state = None
-    training_history = []
-
-    for epoch in range(EPOCHS):
-        model.train()
-        total_loss = 0
-        correct_train = 0
-        total_train = 0
-
-        for features, labels in train_loader:
-            features, labels = features.to(DEVICE), labels.to(DEVICE)
-            optimizer.zero_grad()
-            logits = model(features)
-            loss = criterion(logits, labels)
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item()
-            _, predicted = torch.max(logits.data, 1)
-            total_train += labels.size(0)
-            correct_train += (predicted == labels).sum().item()
-
-        train_acc = correct_train / total_train
-        avg_train_loss = total_loss / len(train_loader)
-        val_acc, val_loss = calculate_accuracy_and_loss(val_loader, model, criterion, DEVICE)
-
-        current_lr = optimizer.param_groups[0]['lr']
-        print(f"Epoch {epoch+1}/{EPOCHS} | LR: {current_lr:.6g} | Loss: {avg_train_loss:.4f}/{val_loss:.4f} | Acc: {train_acc:.4f}/{val_acc:.4f}")
-
-        # Learning rate scheduling (by policy)
-        if scheduler is not None:
-            if LR_SCHEDULER_TYPE.lower() == 'plateau':
-                scheduler.step(val_loss)
-            else:
-                scheduler.step()
-
-        training_history.append({
-            'epoch': epoch + 1, 'lr': current_lr, 'train_loss': avg_train_loss, 'val_loss': val_loss,
-            'train_acc': train_acc, 'val_acc': val_acc
-        })
-
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
-            epochs_no_improve = 0
-            best_model_state = model.state_dict()
-        else:
-            epochs_no_improve += 1
-            if epochs_no_improve >= EARLY_STOP_PATIENCE:
-                print(f"Early stopping at epoch {epoch+1}")
-                break
-
-    pd.DataFrame(training_history).to_csv(TRAINING_HISTORY_PATH, index=False)
-    if best_model_state:
-        torch.save(best_model_state, BEST_MODEL_PATH)
-        print(f"Model saved to {BEST_MODEL_PATH}")
+    datasets = (
+        to_ds(train_x, train_y, train_h),
+        to_ds(val_x, val_y, val_h),
+        to_ds(test_x, test_y, test_h),
+    )
+    split_info = {
+        "n_train_windows": int(len(train_y)),
+        "n_val_windows": int(len(val_y)),
+        "n_test_windows": int(len(test_y)),
+        "val_target_hours": sorted(val_target_hours),
+        "test_target_hours": sorted(test_target_hours),
+        "mix_train_origins": mix_train_origins,
+        "pairs": {"train": train_pairs, "val": val_pairs, "test": test_pairs},
+        "mean": mean.astype(np.float32),
+        "std": std.astype(np.float32),
+    }
+    return datasets, split_info
 
 
-# --- Evaluation on Test Set ---
-print("\nEvaluating test set...")
-model.load_state_dict(torch.load(BEST_MODEL_PATH))
-model.to(DEVICE)
-model.eval()
-
-all_labels = []
-all_predicted = []
-soft_cm_counts = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=float)
-
-with torch.no_grad():
-    for features, labels in test_loader:
-        features, labels = features.to(DEVICE), labels.to(DEVICE)
-        logits = model(features)
-        probs = torch.softmax(logits/2, dim=1)
-        _, predicted = torch.max(probs.data, 1)
-        labels_np = labels.cpu().numpy()
-        preds_np = predicted.cpu().numpy()
-        all_labels.extend(labels_np)
-        all_predicted.extend(preds_np)
-        probs_np = probs.cpu().numpy()
-        for t, p in zip(labels_np, probs_np):
-            soft_cm_counts[t, :] += p
-
-test_acc = (np.array(all_predicted) == np.array(all_labels)).sum() / len(all_labels)
-print(f"Test Accuracy: {test_acc:.4f}")
-
-# Save confusion matrix
-cm_counts = confusion_matrix(all_labels, all_predicted, labels=np.arange(NUM_CLASSES)).astype(int)
-cm_true = confusion_matrix(all_labels, all_predicted, labels=np.arange(NUM_CLASSES), normalize='true')
-
-pd.DataFrame(cm_counts, index=np.arange(NUM_CLASSES)+1, columns=np.arange(NUM_CLASSES)+1).to_csv(
-    'transformer_confusion_matrix_counts.csv', encoding='utf-8-sig')
-pd.DataFrame(cm_true, index=np.arange(NUM_CLASSES)+1, columns=np.arange(NUM_CLASSES)+1).to_csv(
-    'transformer_confusion_matrix_normalized_true.csv', encoding='utf-8-sig')
-
-soft_row_sums = soft_cm_counts.sum(axis=1, keepdims=True)
-soft_row_sums[soft_row_sums == 0] = 1.0
-soft_cm_true = soft_cm_counts / soft_row_sums
-pd.DataFrame(soft_cm_counts, index=np.arange(NUM_CLASSES)+1, columns=np.arange(NUM_CLASSES)+1).to_csv(
-    'confusion_matrix_soft_counts.csv', encoding='utf-8-sig')
-pd.DataFrame(soft_cm_true, index=np.arange(NUM_CLASSES)+1, columns=np.arange(NUM_CLASSES)+1).to_csv(
-    'confusion_matrix_soft_normalized_true.csv', encoding='utf-8-sig')
-print("Confusion matrices saved.")
-
-# Plot confusion matrix
-def plot_confusion_matrix(cm, class_labels, normalize=True, fname=None):
-    fig, ax = plt.subplots(figsize=(14, 12), dpi=300)
-    im = ax.imshow(cm, interpolation='nearest', cmap='Blues', aspect='auto')
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label('Proportion' if normalize else 'Count', rotation=270, labelpad=12)
-    ticks = np.arange(len(class_labels))
-    ax.set_xticks(ticks)
-    ax.set_yticks(ticks)
-    ax.set_xticklabels(class_labels, fontsize=7, rotation=90)
-    ax.set_yticklabels(class_labels, fontsize=7)
-    ax.set_xlabel('Predicted')
-    ax.set_ylabel('True')
-    fig.tight_layout()
-    if fname:
-        fig.savefig(fname, dpi=300, bbox_inches='tight')
-    plt.close(fig)
-
-labels_1based = [str(i) for i in range(1, NUM_CLASSES+1)]
-plot_confusion_matrix(cm_true, labels_1based, normalize=True, fname='confusion_matrix_normalized.png')
-plot_confusion_matrix(cm_counts, labels_1based, normalize=False, fname='confusion_matrix_counts.png')
-print("Confusion matrix figures saved.")
+def blend_case_values(
+    values: torch.Tensor, a: torch.Tensor, b: torch.Tensor, fraction: torch.Tensor
+) -> torch.Tensor:
+    n = values.shape[0]
+    a_idx = a.reshape(n, *([1] * (values.ndim - 1))).expand(*values.shape[:-1], 1)
+    b_idx = b.reshape(n, *([1] * (values.ndim - 1))).expand(*values.shape[:-1], 1)
+    frac = fraction.reshape(n, *([1] * (values.ndim - 2)))
+    return torch.lerp(
+        values.gather(-1, a_idx).squeeze(-1),
+        values.gather(-1, b_idx).squeeze(-1),
+        frac,
+    )
 
 
-# --- Export to ONNX ---
-print("\nExporting to ONNX...")
-model.load_state_dict(torch.load(BEST_MODEL_PATH))
-model.to('cpu')
-model.eval()
+def sample_mixed_batch_gpu(
+    full_basis: torch.Tensor,
+    n_sensors: int,
+    gen: torch.Generator,
+    pair_pool_t: torch.Tensor,
+    origins_t: torch.Tensor,
+    batch_size: int,
+    mean_t: torch.Tensor,
+    std_t: torch.Tensor,
+    hist_off_t: torch.Tensor,
+    lead_off_t: torch.Tensor,
+    with_future: bool,
+):
+    device = full_basis.device
+    dtype = full_basis.dtype
 
-dummy_input = torch.randn(1, SEQ_LEN, MODEL_NUM_FEATURES, dtype=torch.float32)
+    t_idx = torch.randint(0, len(origins_t), (batch_size,), device=device, generator=gen)
+    p_idx = torch.randint(0, len(pair_pool_t), (batch_size,), device=device, generator=gen)
+    sampled_times = origins_t[t_idx]
+    pairs = pair_pool_t[p_idx]
+    a, b = pairs[:, 0], pairs[:, 1]
+    fraction = 0.05 + 0.90 * torch.rand(
+        (batch_size,), device=device, dtype=dtype, generator=gen
+    )
 
-class ProbabilityModel(nn.Module):
-    def __init__(self, transformer_classifier):
-        super().__init__()
-        self.transformer_classifier = transformer_classifier
+    hours = sampled_times[:, None] - hist_off_t[None, :]
+    input_basis = full_basis[hours, :n_sensors, :]
+    history_truth = blend_case_values(input_basis, a, b, fraction)
 
-    def forward(self, x):
-        return self.transformer_classifier(x)
+    time_feat = hours.to(dtype).unsqueeze(-1)
+    raw_feat = torch.cat((time_feat, history_truth), dim=-1)
+    std_feat = (raw_feat - mean_t) / std_t
 
-prob_model = ProbabilityModel(model)
-prob_model.eval()
-
-torch.onnx.export(
-    prob_model, dummy_input, ONNX_MODEL_PATH,
-    input_names=['input'], output_names=['logits'],
-    dynamic_axes={'input': {0: 'batch_size'}, 'logits': {0: 'batch_size'}},
-    opset_version=17
-)
-print(f"ONNX model saved to {ONNX_MODEL_PATH}")
+    offsets = lead_off_t if with_future else lead_off_t[:1]
+    colloc_slice = slice(n_sensors, None) if full_basis.shape[1] > n_sensors else slice(0, n_sensors)
+    probe_basis = full_basis[sampled_times[:, None] + offsets[None, :], colloc_slice, :]
+    probe_truth = blend_case_values(probe_basis, a, b, fraction)
+    return std_feat, input_basis, history_truth, probe_basis, probe_truth
 
 
-# --- ONNX Inference ---
-print("\nRunning ONNX inference...")
+def mix_reconstruction_errors(logits: torch.Tensor, mix_data):
+    _, input_basis, hist_truth, probe_basis, probe_truth = mix_data
+    weights = logits.float().softmax(dim=-1)
+    hist_pred = torch.einsum("btsk,bk->bts", input_basis, weights)
+    probe_pred = torch.einsum("blnk,bk->bln", probe_basis, weights)
+    hist_mae = (hist_pred - hist_truth).abs().mean()
+    curr_mae = (probe_pred[:, 0] - probe_truth[:, 0]).abs().mean()
+    fut_mae = (
+        (probe_pred[:, 1:] - probe_truth[:, 1:]).abs().mean()
+        if probe_pred.shape[1] > 1
+        else None
+    )
+    return hist_mae, curr_mae, fut_mae
 
-# Load normalization parameters (mean/std)
-with open('train_mean_std.csv', 'r', encoding='utf-8') as f:
-    lines = f.readlines()
-    loaded_mean = np.array([float(x) for x in lines[0].strip().split(',')])
-    loaded_std = np.array([float(x) for x in lines[1].strip().split(',')])
 
-# Load inference data
-# TempInput.csv Format Description:
-# Row 1: Column ID + Time points (4, 8, 12, 16, ...)
-# Row 2+: Feature Name + Feature values at each time point
-df_input = pd.read_csv(TEMP_INPUT_PATH, header=None)
-
-print(f"\nTempInput.csv raw shape: {df_input.shape}")
-
-# Extract time points (1st row, starting from 2nd col)
-time_points = df_input.iloc[0, 1:].values.astype(float)  # [4, 8, 12, 16, ...]
-n_timesteps = len(time_points)
-
-# Extract feature data (from 2nd row, starting from 2nd col)
-feature_data = df_input.iloc[1:, 1:].values.astype(float)  # shape: (n_features-1, n_timesteps)
-feature_names = df_input.iloc[1:, 0].values
-
-n_features_without_time = feature_data.shape[0]
-
-print(f"\nData Parsing:")
-print(f"  Time points: {n_timesteps}")
-print(f"  Features (excluding time): {n_features_without_time}")
-
-# Add time points as the first feature
-# Time row: shape (1, n_timesteps)
-time_row = time_points.reshape(1, -1)
-
-# Merge: Time feature + Other features (Δt calculated dynamically within window and appended later)
-input_data_for_onnx = np.vstack([time_row, feature_data])  # shape: (n_features(without Δt), n_timesteps)
-
-n_features_temp = input_data_for_onnx.shape[0]
-print(f"  Total features after adding time: {n_features_temp}")
-
-# Validate feature count
-if n_features_temp != NUM_FEATURES:
-     raise ValueError(f"Feature count mismatch: Input {n_features_temp} != Model {NUM_FEATURES}")
-
-print(f"✓ Feature count validation passed")
-
-# Check time intervals
-if len(time_points) > 1:
-    avg_inference_interval = np.mean(np.diff(time_points))
-    print(f"  Avg inference interval: {avg_inference_interval:.2f}")
-
-# ONNX Inference Session
-session = ort.InferenceSession(ONNX_MODEL_PATH, providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])
-input_name = session.get_inputs()[0].name
-output_name = session.get_outputs()[0].name
-
-# Inference using Causal Sliding Window
-all_group_logits = []
-all_group_probs = []
-prediction_time_labels = []
-
-print(f"\nStarting inference (Causal Sliding Window, Sequence Length={SEQ_LEN})...")
-expected_model_features = NUM_FEATURES + (1 if ADD_DELTA_TIME else 0)
-
-for current_idx in range(n_timesteps):
-    # Construct historical window
-    if current_idx < SEQ_LEN - 1:
-        n_repeats = SEQ_LEN - current_idx - 1
-        repeated_first = np.tile(input_data_for_onnx[:, 0:1], (1, n_repeats))
-        historical_data = input_data_for_onnx[:, 0:current_idx+1]
-        sequence_data = np.concatenate([repeated_first, historical_data], axis=1)
-    else:
-        start_idx = current_idx - SEQ_LEN + 1
-        end_idx = current_idx + 1
-        sequence_data = input_data_for_onnx[:, start_idx:end_idx]
-    
-    # Transpose to (SEQ_LEN, n_features)
-    sequence_features = sequence_data.T  # shape: (SEQ_LEN, NUM_FEATURES)
-
-    # === Execute Z-Score Normalization on all features (including Δt) ===
-    loaded_mean = np.asarray(loaded_mean)
-    loaded_std = np.asarray(loaded_std)
-    if loaded_mean.shape[0] not in (NUM_FEATURES, expected_model_features):
-        raise ValueError(f"train_mean_std.csv length ({loaded_mean.shape[0]}) mismatch expected ({expected_model_features}).")
-
-    # Original feature normalization (first NUM_FEATURES columns)
-    std = loaded_std[:NUM_FEATURES].copy()
-    std[std == 0] = 1.0
-    normalized_features = (sequence_features - loaded_mean[:NUM_FEATURES]) / std
-
-    # If Δt enabled: Calculate based on raw time (unnormalized), append as last column (and normalize)
-    if ADD_DELTA_TIME:
-        seq_time_raw = sequence_features[:, 0]
-        dt = np.zeros((SEQ_LEN, 1), dtype=normalized_features.dtype)
-        if SEQ_LEN > 1:
-            dt[1:, 0] = np.diff(seq_time_raw)
-        if loaded_mean.shape[0] == expected_model_features:
-            dt_std = loaded_std[-1]
-            if dt_std == 0:
-                dt_std = 1.0
-            dt = (dt - loaded_mean[-1]) / dt_std
-        else:
-             print("[!] Δt mean/std not detected. Δt will not be Z-Scored during inference. Suggest retraining.")
-        normalized_features = np.concatenate([normalized_features, dt], axis=1)  # (SEQ_LEN, NUM_FEATURES+1)
-    
-    reshaped_features = normalized_features.reshape(1, SEQ_LEN, expected_model_features).astype(np.float32)
-    
-    # ONNX Inference
-    ort_outputs = session.run([output_name], {input_name: reshaped_features})
-    logits_output = ort_outputs[0][0]
-    probabilities = scipy.special.softmax(logits_output)
-    
-    all_group_logits.append(logits_output)
-    all_group_probs.append(probabilities)
-    prediction_time_labels.append(time_points[current_idx])
-
-print(f"✓ Completed predictions for {len(all_group_probs)} time points")
-
-# Save Inference Results
-output_df_probs = pd.DataFrame(all_group_probs, columns=[f'Condition_{j+1}' for j in range(NUM_CLASSES)])
-output_df_probs.index = prediction_time_labels
-output_df_probs = output_df_probs.T
-output_df_probs.index.name = 'Class'
-output_df_probs.to_csv(PROBABILITIES_OUTPUT_PATH, encoding='utf-8-sig')
-
-output_df_logits = pd.DataFrame(all_group_logits, columns=[f'Class_{j+1}_Logit' for j in range(NUM_CLASSES)])
-output_df_logits.index = prediction_time_labels
-output_df_logits = output_df_logits.T
-output_df_logits.index.name = 'Class'
-output_df_logits.to_csv('case_probabilities_logits.csv', encoding='utf-8-sig')
-print(f"✓ Results saved to {PROBABILITIES_OUTPUT_PATH}")
-print(f"  Format: Rows=Class({NUM_CLASSES}), Cols=TimePoints({n_timesteps})")
-
-# --- Single Sample Test ---
-print("\nTesting random sample...")
-if USE_MULTISCALE:
-    print("Multi-scale mode: using dynamic sampling, skipping single sample test")
-elif len(X_test_scaled) > 0:
-    model.load_state_dict(torch.load(BEST_MODEL_PATH))
-    model.to(DEVICE)
+@torch.inference_mode()
+def evaluate_split(
+    model: nn.Module,
+    loader: DataLoader,
+    ce: nn.Module,
+    full_basis: torch.Tensor,
+    n_sensors: int,
+    mix_data,
+    mode: str,
+    lam_rec: float,
+    device: torch.device,
+):
     model.eval()
+    sensor_basis = full_basis[:, :n_sensors, :]
+    ce_sum, rec_sum, correct, count = 0.0, 0.0, 0, 0
+    all_preds, all_labels = [], []
 
-    random_idx = np.random.randint(0, len(X_test_scaled))
-    sample_features = X_test_scaled[random_idx]
-    sample_true_label_idx = y_test[random_idx]
-    sample_tensor = torch.tensor(sample_features, dtype=torch.float32).unsqueeze(0).to(DEVICE)
+    for x, y, hours, target in loader:
+        x = x.to(device, non_blocking=True)
+        y = y.to(device, non_blocking=True)
+        hours = hours.to(device, non_blocking=True)
+        target = target.to(device, non_blocking=True)
+        with torch.autocast(device.type, enabled=device.type == "cuda"):
+            logits = model(x)
+            loss_ce = ce(logits, y)
+        probs = logits.float().softmax(dim=1)
+        fitted = torch.einsum("btsk,bk->bts", sensor_basis[hours], probs)
+        rec = (fitted - target).abs().mean()
+        n = y.numel()
+        ce_sum += float(loss_ce) * n
+        rec_sum += float(rec) * n
+        preds = logits.argmax(dim=1)
+        correct += int((preds == y).sum())
+        count += n
+        all_preds.append(preds.cpu().numpy())
+        all_labels.append(y.cpu().numpy())
 
-    with torch.no_grad():
-        logits = model(sample_tensor)
-        probabilities = torch.softmax(logits, dim=1)
-        predicted_idx = torch.argmax(probabilities, dim=1).item()
+    pure_ce = ce_sum / count
+    pure_rec = rec_sum / count
+    acc = correct / count
 
-    print(f"Sample {random_idx}: Predicted={predicted_idx+1}, True={sample_true_label_idx+1}")
+    with torch.autocast(device.type, enabled=device.type == "cuda"):
+        mix_logits = model(mix_data[0])
+    mix_hist_mae, mix_curr_mae, _ = mix_reconstruction_errors(mix_logits, mix_data)
+    mix_hist_val = float(mix_hist_mae)
+    mix_curr_val = float(mix_curr_mae)
 
-print("\nFinished.")
+    if mode == "CE_only":
+        sel_score = pure_ce
+    elif mode == "CE_plus_Rec_pure":
+        sel_score = pure_ce + lam_rec * pure_rec
+    elif mode == "CE_plus_Rec_mix":
+        sel_score = pure_ce + lam_rec * 0.5 * (mix_hist_val + mix_curr_val)
+    else:
+        raise ValueError(f"Unsupported mode: {mode}")
+
+    return {
+        "ce": pure_ce,
+        "pure_rec_mae": pure_rec,
+        "acc": acc,
+        "mix_hist_mae": mix_hist_val,
+        "mix_curr_mae": mix_curr_val,
+        "sel_score": sel_score,
+        "preds": np.concatenate(all_preds),
+        "labels": np.concatenate(all_labels),
+    }
+
+
+def export_onnx(model: nn.Module, num_features: int, onnx_path: Path) -> None:
+    model_cpu = copy.deepcopy(model).to("cpu").eval()
+    dummy_input = torch.randn(2, SEQ_LEN, num_features, dtype=torch.float32)
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+    dynamic_batch = torch.export.Dim("batch_size", min=1)
+    torch.onnx.export(
+        model_cpu,
+        (dummy_input,),
+        str(onnx_path),
+        export_params=True,
+        input_names=["input"],
+        output_names=["logits"],
+        dynamic_shapes={"x": {0: dynamic_batch}},
+        opset_version=18,
+        dynamo=True,
+        external_data=False,
+    )
+
+
+def train_seed(
+    seed: int,
+    mode: str,
+    lam_rec: float,
+    epochs: int,
+    patience: int,
+    batch_size: int,
+    lr: float,
+    datasets,
+    full_basis: torch.Tensor,
+    n_sensors: int,
+    num_classes: int,
+    gpu_consts: dict,
+    out_dir: Path,
+    device: torch.device,
+    export_onnx_models: bool = True,
+) -> dict:
+    set_seed(seed)
+    num_features = n_sensors + 1
+    mean_t = gpu_consts["mean_t"]
+    std_t = gpu_consts["std_t"]
+    hist_off_t = gpu_consts["hist_off_t"]
+    lead_off_t = gpu_consts["lead_off_t"]
+    sensor_basis = full_basis[:, :n_sensors, :]
+
+    gen_val = torch.Generator(device=device).manual_seed(1703)
+    mix_val = sample_mixed_batch_gpu(
+        full_basis, n_sensors, gen_val, gpu_consts["val_pairs"],
+        gpu_consts["val_origins"], 768, mean_t, std_t, hist_off_t, lead_off_t, False,
+    )
+    gen_test = torch.Generator(device=device).manual_seed(1704)
+    mix_test = sample_mixed_batch_gpu(
+        full_basis, n_sensors, gen_test, gpu_consts["test_pairs"],
+        gpu_consts["test_origins"], 512, mean_t, std_t, hist_off_t, lead_off_t, False,
+    )
+
+    loaders = [
+        DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=(i == 0),
+            pin_memory=(device.type == "cuda"),
+        )
+        for i, ds in enumerate(datasets)
+    ]
+
+    model = TransformerClassifier(num_features, num_classes, seq_len=SEQ_LEN).to(device)
+    ce = nn.CrossEntropyLoss(label_smoothing=0.2)
+    optim = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optim,
+        max_lr=lr,
+        epochs=epochs,
+        steps_per_epoch=len(loaders[0]),
+        pct_start=0.1,
+        div_factor=10,
+        final_div_factor=100,
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    gen_tr = torch.Generator(device=device).manual_seed(seed + 1000)
+
+    best_val, best_epoch, best_state = float("inf"), 0, None
+    history = []
+    t0 = time.perf_counter()
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        tr_ce, tr_rec, tr_n, n_steps = 0.0, 0.0, 0, 0
+        for x, y, hours, target in loaders[0]:
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            hours = hours.to(device, non_blocking=True)
+            target = target.to(device, non_blocking=True)
+            bsz = len(y)
+            optim.zero_grad(set_to_none=True)
+
+            if mode == "CE_plus_Rec_mix":
+                mix_tr = sample_mixed_batch_gpu(
+                    full_basis, n_sensors, gen_tr, gpu_consts["train_pairs"],
+                    gpu_consts["mix_train_origins"], batch_size, mean_t, std_t,
+                    hist_off_t, lead_off_t, True,
+                )
+                feat_cat = torch.cat((x, mix_tr[0]), dim=0)
+                with torch.autocast(device.type, enabled=(device.type == "cuda")):
+                    logits_cat = model(feat_cat)
+                    logits_pure, logits_mix = logits_cat[:bsz], logits_cat[bsz:]
+                    loss_ce = ce(logits_pure, y)
+                m_hist, m_curr, m_fut = mix_reconstruction_errors(logits_mix, mix_tr)
+                rec_loss = (m_hist + m_curr + m_fut) / 3.0
+                loss = loss_ce + lam_rec * rec_loss
+            else:
+                with torch.autocast(device.type, enabled=(device.type == "cuda")):
+                    logits_pure = model(x)
+                    loss_ce = ce(logits_pure, y)
+                probs_pure = logits_pure.float().softmax(dim=1)
+                fitted = torch.einsum("btsk,bk->bts", sensor_basis[hours], probs_pure)
+                rec_loss = (fitted - target).abs().mean()
+                loss = loss_ce + lam_rec * rec_loss if mode == "CE_plus_Rec_pure" else loss_ce
+
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Non-finite loss at seed={seed}, epoch={epoch}")
+            scaler.scale(loss).backward()
+            scaler.unscale_(optim)
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optim)
+            scaler.update()
+            scheduler.step()
+
+            tr_n += bsz
+            n_steps += 1
+            tr_ce += float(loss_ce.detach()) * bsz
+            tr_rec += float(rec_loss.detach())
+
+        val_m = evaluate_split(
+            model, loaders[1], ce, full_basis, n_sensors, mix_val, mode, lam_rec, device
+        )
+        history.append(
+            {
+                "epoch": epoch,
+                "train_ce": tr_ce / tr_n,
+                "train_rec_mae_C": tr_rec / n_steps,
+                "val_ce": val_m["ce"],
+                "val_pure_rec_mae_C": val_m["pure_rec_mae"],
+                "val_mix_hist_mae_C": val_m["mix_hist_mae"],
+                "val_mix_curr_mae_C": val_m["mix_curr_mae"],
+                "val_sel_score": val_m["sel_score"],
+                "val_acc": val_m["acc"],
+            }
+        )
+        if val_m["sel_score"] < best_val - 1e-7:
+            best_val = val_m["sel_score"]
+            best_epoch = epoch
+            best_state = copy.deepcopy({k: v.cpu() for k, v in model.state_dict().items()})
+        if epoch - best_epoch >= patience:
+            break
+
+    assert best_state is not None
+    ckpt_path = out_dir / f"{mode}_seed{seed}.pth"
+    hist_path = out_dir / f"training_history_{mode}_seed{seed}.csv"
+    torch.save(best_state, ckpt_path)
+    pd.DataFrame(history).to_csv(hist_path, index=False, float_format="%.6f")
+
+    model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+    if export_onnx_models:
+        export_onnx(model, num_features, out_dir / f"{mode}_seed{seed}.onnx")
+
+    test_m = evaluate_split(
+        model, loaders[2], ce, full_basis, n_sensors, mix_test, mode, lam_rec, device
+    )
+    return {
+        "seed": seed,
+        "best_epoch": best_epoch,
+        "epochs_run": epoch,
+        "train_sec": round(time.perf_counter() - t0, 2),
+        "val_sel_score": float(best_val),
+        "val_acc": float(history[best_epoch - 1]["val_acc"]),
+        "test_ce": float(test_m["ce"]),
+        "test_acc": float(test_m["acc"]),
+        "test_mix_curr_mae_C": float(test_m["mix_curr_mae"]),
+        "ckpt_path": ckpt_path,
+    }
+
+
+def build_causal_windows(times: np.ndarray, residual_arr: np.ndarray) -> np.ndarray:
+    """Build [N, 3, 1+S] causal lookback windows [t0-8, t0-4, t0].
+
+    Uses discrete causal left-padding for uniform 4 h time grids and PCHIP
+    interpolation when timestamps use sparse non-4 h intervals (e.g., 0, 10, ..., 672).
+    """
+    diffs = np.diff(times)
+    if len(diffs) > 0 and np.allclose(diffs, STEP_HOURS, atol=1e-4):
+        x = np.column_stack((times, residual_arr.T))
+        pos = np.arange(len(x))[:, None] - np.array([2, 1, 0])
+        return x[pos.clip(min=0)].astype(np.float32)
+
+    interp = PchipInterpolator(times.astype(np.float64), residual_arr.astype(np.float64), axis=1)
+    win_hours = (times[:, None] - HISTORY_OFFSETS[None, :]).clip(min=float(times[0]))
+    res_win = np.transpose(interp(win_hours), (1, 2, 0)).astype(np.float32)
+    return np.concatenate((win_hours[:, :, None].astype(np.float32), res_win), axis=-1)
+
+
+@torch.inference_mode()
+def run_ensemble_inference(
+    ckpt_paths: list[Path],
+    scaler_path: Path,
+    temp_input_path: Path,
+    output_csv: Path,
+    num_classes: int,
+    device: torch.device,
+) -> None:
+    """Average Softmax case weights across checkpoints for a residual TempInput CSV."""
+    scaler = np.loadtxt(scaler_path, delimiter=",", dtype=np.float32)
+    mean, std = scaler[0], scaler[1].copy()
+    std[std == 0] = 1.0
+
+    df_in = pd.read_csv(temp_input_path, index_col=0)
+    times = np.asarray([float(c) for c in df_in.columns], dtype=np.float64)
+    res_arr = df_in.to_numpy(dtype=np.float32)  # [S, N]
+    windows = build_causal_windows(times, res_arr)
+    x_std = torch.as_tensor((windows - mean) / std, dtype=torch.float32, device=device)
+
+    prob_sum = np.zeros((len(times), num_classes), dtype=np.float64)
+    num_features = windows.shape[-1]
+    for ck in ckpt_paths:
+        model = TransformerClassifier(num_features, num_classes, seq_len=SEQ_LEN).to(device)
+        model.load_state_dict(torch.load(ck, map_location=device, weights_only=True))
+        model.eval()
+        prob_sum += model(x_std).softmax(dim=1).cpu().numpy()
+
+    probs = (prob_sum / len(ckpt_paths)).T
+    cols = [str(int(t)) if float(t).is_integer() else f"{t:g}" for t in times]
+    out_df = pd.DataFrame(
+        probs,
+        index=[f"Class_{i}" for i in range(1, num_classes + 1)],
+        columns=cols,
+    )
+    out_df.index.name = "Class"
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    out_df.to_csv(output_csv, float_format="%.8f", encoding="utf-8-sig")
+    print(f"Saved ensemble weights ({len(ckpt_paths)} seeds) -> {output_csv}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", type=Path, default=DATA_DIR / "one-hot_dataset_v3.csv")
+    parser.add_argument("--basis-npz", type=Path, default=DATA_DIR / "reconstruction_basis.npz")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
+    parser.add_argument("--scaler", type=Path, default=DATA_DIR / "train_mean_std.csv")
+    parser.add_argument(
+        "--mode",
+        choices=("CE_plus_Rec_mix", "CE_only", "CE_plus_Rec_pure"),
+        default="CE_plus_Rec_mix",
+    )
+    parser.add_argument("--lambda-rec", type=float, default=0.02)
+    parser.add_argument("--seeds", default="42,43,44,45,46")
+    parser.add_argument("--epochs", type=int, default=150)
+    parser.add_argument("--patience", type=int, default=30)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--lr", type=float, default=8e-4)
+    parser.add_argument("--num-classes", type=int, default=31)
+    parser.add_argument("--no-onnx", action="store_true", help="Skip ONNX export after training")
+    parser.add_argument("--infer-only", action="store_true", help="Run inference only from saved checkpoints")
+    parser.add_argument(
+        "--inputs",
+        nargs="*",
+        type=Path,
+        default=[
+            DATA_DIR / "TempInput_v3.csv",
+            DATA_DIR / "TempInput-T1.csv",
+            DATA_DIR / "TempInput-T2.csv",
+        ],
+        help="Residual TempInput CSVs to score after training or with --infer-only",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.infer_only:
+        ckpts = [args.output_dir / f"{args.mode}_seed{sd}.pth" for sd in seeds]
+        missing = [str(p) for p in ckpts if not p.is_file()]
+        if missing:
+            raise FileNotFoundError(f"Missing checkpoints for --infer-only: {missing}")
+        for inp in args.inputs:
+            if inp.is_file():
+                out_csv = args.output_dir / f"weights_{inp.stem}.csv"
+                run_ensemble_inference(ckpts, args.scaler, inp, out_csv, args.num_classes, device)
+        return
+
+    basis_arg = args.basis_npz if args.basis_npz.is_file() else None
+    traces, full_basis_np, sensor_ids, num_classes = load_dataset_and_basis(
+        args.dataset, basis_arg
+    )
+    n_sensors = len(sensor_ids)
+    if basis_arg is None:
+        print(
+            f"[info] Optional interior basis not found ({args.basis_npz}); "
+            f"using {n_sensors} sensor trajectories from {args.dataset.name} for mixture reconstruction."
+        )
+    datasets, split_info = build_grouped_splits(
+        traces, num_classes, scaler_out=args.output_dir / "train_mean_std.csv"
+    )
+    full_basis = torch.as_tensor(full_basis_np, dtype=torch.float32, device=device)
+
+    gpu_consts = {
+        "mean_t": torch.as_tensor(split_info["mean"], dtype=torch.float32, device=device),
+        "std_t": torch.as_tensor(split_info["std"], dtype=torch.float32, device=device),
+        "hist_off_t": torch.as_tensor(HISTORY_OFFSETS, dtype=torch.long, device=device),
+        "lead_off_t": torch.as_tensor((0, *FUTURE_LEADS), dtype=torch.long, device=device),
+        "train_pairs": torch.as_tensor(split_info["pairs"]["train"], dtype=torch.long, device=device),
+        "val_pairs": torch.as_tensor(split_info["pairs"]["val"], dtype=torch.long, device=device),
+        "test_pairs": torch.as_tensor(split_info["pairs"]["test"], dtype=torch.long, device=device),
+        "mix_train_origins": torch.as_tensor(split_info["mix_train_origins"], dtype=torch.long, device=device),
+        "val_origins": torch.as_tensor(split_info["val_target_hours"], dtype=torch.long, device=device),
+        "test_origins": torch.as_tensor(split_info["test_target_hours"], dtype=torch.long, device=device),
+    }
+
+    summaries = []
+    ckpts = []
+    for sd in seeds:
+        rec = train_seed(
+            seed=sd,
+            mode=args.mode,
+            lam_rec=args.lambda_rec,
+            epochs=args.epochs,
+            patience=args.patience,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            datasets=datasets,
+            full_basis=full_basis,
+            n_sensors=n_sensors,
+            num_classes=num_classes,
+            gpu_consts=gpu_consts,
+            out_dir=args.output_dir,
+            device=device,
+            export_onnx_models=not args.no_onnx,
+        )
+        ckpts.append(rec.pop("ckpt_path"))
+        summaries.append(rec)
+        print(
+            f"seed={sd}: best_epoch={rec['best_epoch']}, "
+            f"val_acc={rec['val_acc']:.4f}, test_acc={rec['test_acc']:.4f}, "
+            f"test_mix_curr_mae={rec['test_mix_curr_mae_C']:.4f} C"
+        )
+
+    (args.output_dir / "training_summary.json").write_text(
+        json.dumps(summaries, indent=2), encoding="utf-8"
+    )
+    scaler_to_use = args.output_dir / "train_mean_std.csv"
+    for inp in args.inputs:
+        if inp.is_file():
+            out_csv = args.output_dir / f"weights_{inp.stem}.csv"
+            run_ensemble_inference(ckpts, scaler_to_use, inp, out_csv, num_classes, device)
+
+
+if __name__ == "__main__":
+    main()
